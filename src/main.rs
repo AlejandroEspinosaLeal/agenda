@@ -22,6 +22,7 @@ fn main() -> eframe::Result<()> {
     let autostart = std::env::args().any(|a| a == "--autostart");
     if autostart {
         tray::START_HIDDEN.store(true, Ordering::SeqCst);
+        tray::WINDOW_HIDDEN.store(true, Ordering::SeqCst);
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -37,7 +38,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             theme::setup_fonts(&cc.egui_ctx);
-            Ok(Box::new(AgendaApp::new()))
+            Ok(Box::new(AgendaApp::new_with_ctx(Some(cc.egui_ctx.clone()))))
         }),
     )
 }

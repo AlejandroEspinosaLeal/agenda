@@ -13,6 +13,10 @@ const ENV_TOAST_XML: &str = "MIAGENDA_TOAST_XML";
 /// on the first frame to keep the window hidden.
 pub static START_HIDDEN: AtomicBool = AtomicBool::new(false);
 
+/// Tracks whether the main viewport is currently hidden in the system tray so
+/// background auto-updates can still complete while `eframe::App::update` is idle.
+pub static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+
 /// Set when the user picks "Salir" in the tray menu so `CloseRequested` may
 /// actually close instead of hiding to the tray.
 pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);

@@ -1,34 +1,39 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use eframe::egui;
 use serde::Deserialize;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RELEASES_API: &str =
     "https://api.github.com/repos/AlejandroEspinosaLeal/agenda/releases/latest";
 const INSTALLER_NAME: &str = "Mi_Agenda_Setup.exe";
+const USER_AGENT: &str = "MiAgenda-Updater";
 
 const ENV_RELEASES_URL: &str = "MIAGENDA_RELEASES_URL";
 const ENV_UPDATE_URL: &str = "MIAGENDA_UPDATE_URL";
 const ENV_UPDATE_DEST: &str = "MIAGENDA_UPDATE_DEST";
 
-/// Reads the latest release metadata. All user-influenced values are passed via
-/// environment variables so nothing is interpolated into the PowerShell script.
-const FETCH_SCRIPT: &str = r#"
+/// Fallback PowerShell fetcher (forces UTF-8 stdout and projects only tag + assets).
+const FETCH_SCRIPT_FALLBACK: &str = r#"
+$ProgressPreference = 'SilentlyContinue';
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;
-$r = Invoke-RestMethod -Uri $env:MIAGENDA_RELEASES_URL -Headers @{'User-Agent'='MiAgenda-Updater'} -TimeoutSec 10;
-$r | ConvertTo-Json -Depth 4 -Compress
+$r = Invoke-RestMethod -UseBasicParsing -Uri $env:MIAGENDA_RELEASES_URL -Headers @{'User-Agent'='MiAgenda-Updater'} -TimeoutSec 15;
+@{ tag_name = $r.tag_name; assets = @($r.assets | Select-Object name, browser_download_url) } | ConvertTo-Json -Depth 4 -Compress
 "#;
 
-/// Downloads a single file to the staging directory. URL and destination are
-/// read from `$env:` variables to avoid any command-string interpolation.
-const DOWNLOAD_SCRIPT: &str = r#"
+/// Fallback PowerShell downloader (`-UseBasicParsing` avoids IE first-run errors).
+const DOWNLOAD_SCRIPT_FALLBACK: &str = r#"
+$ProgressPreference = 'SilentlyContinue';
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;
-Invoke-WebRequest -Uri $env:MIAGENDA_UPDATE_URL -OutFile $env:MIAGENDA_UPDATE_DEST -Headers @{'User-Agent'='MiAgenda-Updater'} -TimeoutSec 60
+Invoke-WebRequest -UseBasicParsing -Uri $env:MIAGENDA_UPDATE_URL -OutFile $env:MIAGENDA_UPDATE_DEST -Headers @{'User-Agent'='MiAgenda-Updater'} -TimeoutSec 90
 "#;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -37,7 +42,6 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct ReleaseInfo {
     pub version: String,
     pub download_url: String,
-    /// Optional `.sha256` asset published next to the installer.
     pub sha256_url: Option<String>,
 }
 
@@ -48,11 +52,6 @@ pub enum UpdateStatus {
     UpToDate,
     Downloading(String),
     Error(String),
-}
-
-enum WorkerMsg {
-    CheckDone(Result<Option<ReleaseInfo>, String>),
-    DownloadDone(Result<PathBuf, String>),
 }
 
 #[derive(Deserialize)]
@@ -69,19 +68,31 @@ struct GitHubAsset {
 
 pub struct Updater {
     pub status: UpdateStatus,
-    rx: Option<Receiver<WorkerMsg>>,
+    shared_status: Arc<Mutex<UpdateStatus>>,
+    ready_rx: Option<Receiver<PathBuf>>,
+    ctx: Option<egui::Context>,
 }
 
 impl Updater {
-    pub fn new() -> Self {
+    pub fn new(ctx: Option<egui::Context>) -> Self {
         Self {
             status: UpdateStatus::Idle,
-            rx: None,
+            shared_status: Arc::new(Mutex::new(UpdateStatus::Idle)),
+            ready_rx: None,
+            ctx,
         }
     }
 
-    /// Starts an asynchronous check against GitHub Releases.
+    fn sync_status(&mut self) {
+        if let Ok(guard) = self.shared_status.lock() {
+            self.status = guard.clone();
+        }
+    }
+
+    /// Runs check -> download -> SHA-256 verification autonomously in one background thread
+    /// so updates succeed even when the window is hidden (`--autostart` / minimized to tray).
     pub fn check_for_updates(&mut self) {
+        self.sync_status();
         if matches!(
             self.status,
             UpdateStatus::Checking | UpdateStatus::Downloading(_)
@@ -89,55 +100,76 @@ impl Updater {
             return;
         }
         self.status = UpdateStatus::Checking;
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-
-        thread::spawn(move || {
-            let res = fetch_latest_release();
-            let _ = tx.send(WorkerMsg::CheckDone(res));
-        });
-    }
-
-    /// Downloads the installer into the app staging folder and signals completion.
-    pub fn start_download(&mut self, release: ReleaseInfo) {
-        if matches!(self.status, UpdateStatus::Downloading(_)) {
-            return;
+        if let Ok(mut guard) = self.shared_status.lock() {
+            *guard = UpdateStatus::Checking;
         }
-        self.status = UpdateStatus::Downloading(release.version.clone());
+
         let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
+        self.ready_rx = Some(rx);
+        let shared = Arc::clone(&self.shared_status);
+        let ctx = self.ctx.clone();
 
         thread::spawn(move || {
-            let res = download_installer(&release.download_url, release.sha256_url.as_deref());
-            let _ = tx.send(WorkerMsg::DownloadDone(res));
+            let set_state = |st: UpdateStatus| {
+                if let Ok(mut guard) = shared.lock() {
+                    *guard = st;
+                }
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            };
+
+            // Retry once after 12s if the initial check fails (e.g. Wi-Fi still connecting on boot)
+            let check_res = match fetch_latest_release() {
+                Ok(ok) => Ok(ok),
+                Err(_) => {
+                    thread::sleep(Duration::from_secs(12));
+                    fetch_latest_release()
+                }
+            };
+
+            let info = match check_res {
+                Ok(Some(info)) => info,
+                Ok(None) => {
+                    set_state(UpdateStatus::UpToDate);
+                    return;
+                }
+                Err(err) => {
+                    set_state(UpdateStatus::Error(err));
+                    return;
+                }
+            };
+
+            set_state(UpdateStatus::Downloading(info.version.clone()));
+
+            match download_installer(&info.download_url, info.sha256_url.as_deref()) {
+                Ok(path) => {
+                    // If hidden in tray (`--autostart`), `eframe::App::update` isn't ticking:
+                    // launch installer directly and exit cleanly.
+                    if crate::tray::WINDOW_HIDDEN.load(Ordering::SeqCst)
+                        && launch_installer(&path).is_ok()
+                    {
+                        std::process::exit(0);
+                    }
+                    let _ = tx.send(path);
+                    if let Some(c) = &ctx {
+                        c.request_repaint();
+                    }
+                }
+                Err(err) => {
+                    set_state(UpdateStatus::Error(err));
+                }
+            }
         });
     }
 
-    /// Polls background update worker; returns `Some(installer_path)` when ready to launch.
+    /// Syncs status and returns `Some(installer_path)` when ready to launch.
     pub fn poll(&mut self) -> Option<PathBuf> {
-        let rx = self.rx.as_ref()?;
-        let msg = rx.try_recv().ok()?;
-        self.rx = None;
-
-        match msg {
-            WorkerMsg::CheckDone(Ok(Some(info))) => {
-                // Auto-download as soon as a newer GitHub release is detected
-                self.start_download(info);
-            }
-            WorkerMsg::CheckDone(Ok(None)) => {
-                self.status = UpdateStatus::UpToDate;
-            }
-            WorkerMsg::CheckDone(Err(err)) => {
-                self.status = UpdateStatus::Error(err);
-            }
-            WorkerMsg::DownloadDone(Ok(path)) => {
-                return Some(path);
-            }
-            WorkerMsg::DownloadDone(Err(err)) => {
-                self.status = UpdateStatus::Error(err);
-            }
-        }
-        None
+        self.sync_status();
+        let rx = self.ready_rx.as_ref()?;
+        let path = rx.try_recv().ok()?;
+        self.ready_rx = None;
+        Some(path)
     }
 }
 
@@ -150,8 +182,13 @@ pub fn launch_installer(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("No se pudo iniciar el instalador: {e}"))
 }
 
-/// Absolute path to Windows PowerShell so a planted binary in the working
-/// directory cannot hijack the call.
+fn system32_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
 fn powershell_exe() -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -174,9 +211,44 @@ fn is_allowed_github_url(url: &str) -> bool {
     rest.starts_with("objects.githubusercontent.com/")
 }
 
-fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
+fn fetch_release_json() -> Result<Option<Vec<u8>>, String> {
+    let curl = system32_exe("curl.exe");
+    if curl.exists() {
+        let out = Command::new(curl)
+            .args([
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--location",
+                "--max-time",
+                "15",
+                "-H",
+                &format!("User-Agent: {USER_AGENT}"),
+                "-H",
+                "Accept: application/vnd.github+json",
+                RELEASES_API,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Error al ejecutar curl.exe: {e}"))?;
+
+        if out.status.success() {
+            return Ok(Some(out.stdout));
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("404") {
+            return Ok(None);
+        }
+    }
+
+    // Fallback to PowerShell with explicit UTF-8 + `-UseBasicParsing`
     let output = Command::new(powershell_exe())
-        .args(["-NoProfile", "-NonInteractive", "-Command", FETCH_SCRIPT])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            FETCH_SCRIPT_FALLBACK,
+        ])
         .env(ENV_RELEASES_URL, RELEASES_API)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -189,8 +261,14 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
         }
         return Err("No se pudo conectar con GitHub Releases".to_owned());
     }
+    Ok(Some(output.stdout))
+}
 
-    let raw = String::from_utf8_lossy(&output.stdout);
+fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
+    let Some(bytes) = fetch_release_json()? else {
+        return Ok(None);
+    };
+    let raw = String::from_utf8_lossy(&bytes);
     let release: GitHubRelease = serde_json::from_str(raw.trim())
         .map_err(|e| format!("Respuesta inválida de GitHub: {e}"))?;
 
@@ -243,12 +321,43 @@ fn unique_installer_name() -> String {
     format!("Mi_Agenda_Setup_update_{nanos:032x}_{pid:08x}.exe")
 }
 
-fn download_with_powershell(url: &str, dest: &Path) -> Result<(), String> {
+fn download_file(url: &str, dest: &Path) -> Result<(), String> {
     if !is_allowed_github_url(url) {
         return Err("URL de descarga de actualización no permitida".to_owned());
     }
+
+    let curl = system32_exe("curl.exe");
+    if curl.exists() {
+        let out = Command::new(curl)
+            .args([
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--location",
+                "--max-time",
+                "120",
+                "-H",
+                &format!("User-Agent: {USER_AGENT}"),
+                "-o",
+            ])
+            .arg(dest.as_os_str())
+            .arg(url)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Error al descargar con curl.exe: {e}"))?;
+
+        if out.status.success() {
+            return Ok(());
+        }
+    }
+
     let output = Command::new(powershell_exe())
-        .args(["-NoProfile", "-NonInteractive", "-Command", DOWNLOAD_SCRIPT])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            DOWNLOAD_SCRIPT_FALLBACK,
+        ])
         .env(ENV_UPDATE_URL, url)
         .env(ENV_UPDATE_DEST, dest.as_os_str())
         .creation_flags(CREATE_NO_WINDOW)
@@ -269,21 +378,17 @@ fn download_installer(url: &str, sha256_url: Option<&str>) -> Result<PathBuf, St
     let file_name = unique_installer_name();
     let dest = dir.join(&file_name);
 
-    download_with_powershell(url, &dest)?;
+    download_file(url, &dest)?;
 
     if let Some(sha_url) = sha256_url {
         let sha_path = dir.join(format!("{file_name}.sha256"));
-        let verify = download_with_powershell(sha_url, &sha_path)
-            .and_then(|_| verify_sha256(&dest, &sha_path));
+        let verify =
+            download_file(sha_url, &sha_path).and_then(|_| verify_sha256(&dest, &sha_path));
         let _ = std::fs::remove_file(&sha_path);
         if let Err(err) = verify {
             let _ = std::fs::remove_file(&dest);
             return Err(err);
         }
-    } else {
-        eprintln!(
-            "[updater] La release no publica {INSTALLER_NAME}.sha256; no se pudo verificar la integridad del instalador."
-        );
     }
 
     Ok(dest)

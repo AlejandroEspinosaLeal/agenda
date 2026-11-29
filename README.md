@@ -5,7 +5,7 @@
 
   ![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)
   ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows)
-  ![Version](https://img.shields.io/badge/Version-1.3.0-4338CA)
+  ![Version](https://img.shields.io/badge/Version-1.3.1-4338CA)
   [![CI](https://github.com/AlejandroEspinosaLeal/agenda/actions/workflows/ci.yml/badge.svg)](https://github.com/AlejandroEspinosaLeal/agenda/actions/workflows/ci.yml)
   [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 

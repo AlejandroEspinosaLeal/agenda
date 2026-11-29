@@ -82,7 +82,7 @@ pub struct AgendaApp {
 }
 
 impl AgendaApp {
-    pub fn new() -> Self {
+    pub fn new_with_ctx(ctx: Option<egui::Context>) -> Self {
         let today = Date::today();
         let storage_path = TaskStore::default_storage_path();
         let (store, status_error) = match TaskStore::load(&storage_path) {
@@ -94,7 +94,7 @@ impl AgendaApp {
         };
 
         let mut tray = TrayController::new().ok();
-        let mut updater = Updater::new();
+        let mut updater = Updater::new(ctx);
         updater.check_for_updates();
 
         let show_tour = !store.onboarding_completed;
@@ -254,6 +254,7 @@ impl AgendaApp {
         };
         match action {
             TrayAction::OpenFull => {
+                crate::tray::WINDOW_HIDDEN.store(false, std::sync::atomic::Ordering::SeqCst);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
@@ -2054,12 +2055,14 @@ impl AgendaApp {
 impl eframe::App for AgendaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if crate::tray::START_HIDDEN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            crate::tray::WINDOW_HIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         if ctx.input(|i| i.viewport().close_requested())
             && !crate::tray::QUIT_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
         {
             // Minimize to the tray instead of exiting unless "Salir" was chosen.
+            crate::tray::WINDOW_HIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
